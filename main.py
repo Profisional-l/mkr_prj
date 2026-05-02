@@ -232,8 +232,7 @@ class MainWindow(QMainWindow):
         method_layout.addWidget(self.method_combo)
 
         self.method_description = QLabel("Описание метода будет здесь")
-        self.method_description.setStyleSheet(
-            """
+        self.method_description.setStyleSheet("""
             QLabel {
                 background-color: #252525;
                 color: #f8fafc;
@@ -242,8 +241,7 @@ class MainWindow(QMainWindow):
                 border: 1px solid #334155;
                 font-size: 12pt;
             }
-        """
-        )
+        """)
         self.method_description.setWordWrap(True)
         method_layout.addWidget(self.method_description)
 
@@ -279,8 +277,7 @@ class MainWindow(QMainWindow):
 
         # Кнопка расчета
         self.calc_button = QPushButton("Рассчитать")
-        self.calc_button.setStyleSheet(
-            """
+        self.calc_button.setStyleSheet("""
             QPushButton {
                 background-color: #4CAF50;
                 color: white;
@@ -292,8 +289,7 @@ class MainWindow(QMainWindow):
             QPushButton:hover {
                 background-color: #45a049;
             }
-        """
-        )
+        """)
         self.calc_button.clicked.connect(self.calculate)
         left_layout.addWidget(self.calc_button)
 
@@ -341,6 +337,11 @@ class MainWindow(QMainWindow):
         mkr_solver = MKRSolver()
         self.solvers[mkr_solver.name] = mkr_solver
         self.method_combo.addItem(mkr_solver.name)
+
+        # Добавляем МКЭ
+        fem_solver = FEMSolver()
+        self.solvers[fem_solver.name] = fem_solver
+        self.method_combo.addItem(fem_solver.name)
 
         # Здесь можно будет добавить другие методы
         # Например:
@@ -473,18 +474,113 @@ class FEMSolver(BaseSolver):
 
     def __init__(self):
         super().__init__()
-        self.name = "МКЭ (в разработке)"
-        self.description = "Метод конечных элементов - будет реализован позже"
+        self.name = "МКЭ (консольная балка)"
+        self.description = (
+            "Метод конечных элементов для консольной балки с силой на конце"
+        )
 
     def solve(self, params):
-        # Заглушка
         L = params["L"]
+        EI = params["EI"]
+        P = params["P"]
         n = params["n"]
+
+        if n < 1:
+            raise ValueError("Количество конечных элементов должно быть не меньше 1")
+
         x = np.linspace(0, L, n + 1)
-        return x, np.zeros(n + 1), np.zeros(n + 1), np.zeros(n + 1)
+
+        # Для балки Эйлера-Бернулли на узел приходится 2 степени свободы:
+        # прогиб и угол поворота сечения.
+        dof_count = 2 * (n + 1)
+        stiffness = np.zeros((dof_count, dof_count))
+        load = np.zeros(dof_count)
+
+        element_length = L / n
+        factor = EI / element_length**3
+        k_local = factor * np.array(
+            [
+                [12.0, 6.0 * element_length, -12.0, 6.0 * element_length],
+                [
+                    6.0 * element_length,
+                    4.0 * element_length**2,
+                    -6.0 * element_length,
+                    2.0 * element_length**2,
+                ],
+                [-12.0, -6.0 * element_length, 12.0, -6.0 * element_length],
+                [
+                    6.0 * element_length,
+                    2.0 * element_length**2,
+                    -6.0 * element_length,
+                    4.0 * element_length**2,
+                ],
+            ]
+        )
+
+        # Сборка глобальной матрицы жесткости
+        for element_index in range(n):
+            start_node = element_index
+            element_dofs = [
+                2 * start_node,
+                2 * start_node + 1,
+                2 * (start_node + 1),
+                2 * (start_node + 1) + 1,
+            ]
+
+            for local_row in range(4):
+                for local_col in range(4):
+                    stiffness[
+                        element_dofs[local_row], element_dofs[local_col]
+                    ] += k_local[local_row, local_col]
+
+        # Концентрированная сила на свободном конце балки
+        load[2 * n] = P
+
+        # Заделка: прогиб и поворот равны нулю
+        fixed_dofs = [0, 1]
+        free_dofs = [index for index in range(dof_count) if index not in fixed_dofs]
+
+        reduced_stiffness = stiffness[np.ix_(free_dofs, free_dofs)]
+        reduced_load = load[free_dofs]
+
+        displacements = np.zeros(dof_count)
+        displacements[free_dofs] = np.linalg.solve(reduced_stiffness, reduced_load)
+
+        v = displacements[0::2]
+
+        # Момент и поперечная сила по узловым прогибам.
+        # Это дает понятные эпюры в том же формате, что и у МКР.
+        M = np.zeros(n + 1)
+        Q = np.zeros(n + 1)
+
+        for i in range(n + 1):
+            if i == 0:
+                M[i] = EI * (2.0 * v[1] - 2.0 * v[0]) / element_length**2
+            elif i == n:
+                M[i] = 0.0
+            else:
+                M[i] = EI * (v[i - 1] - 2.0 * v[i] + v[i + 1]) / element_length**2
+
+        for i in range(n + 1):
+            if i == 0:
+                Q[i] = (M[1] - M[0]) / element_length
+            elif i == n:
+                Q[i] = (M[n] - M[n - 1]) / element_length
+            else:
+                Q[i] = (M[i + 1] - M[i - 1]) / (2.0 * element_length)
+
+        return x, v, M, Q
 
     def get_analytical(self, params, x):
-        return self.solve(params)[1:]
+        L = params["L"]
+        EI = params["EI"]
+        P = params["P"]
+
+        v = P / (6 * EI) * (3 * L * x**2 - x**3)
+        M = P * (L - x)
+        Q = P * np.ones_like(x)
+
+        return v, M, Q
 
 
 # ========== Запуск приложения ==========
